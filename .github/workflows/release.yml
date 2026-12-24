@@ -1,0 +1,260 @@
+# Builds Orion Worship from its private repository and publishes the installers
+# here. Only a manual run starts it, and it always builds the source's main branch.
+#
+# This repository and its logs are public, so:
+# - Build output goes to a file, since compiler messages can quote source code.
+#   A failure shows only the error lines and file names.
+# - Nothing is cached or kept as an artifact, and only GitHub's own actions run.
+# - Never add a pull_request trigger.
+#
+# Secrets: SOURCE_DEPLOY_KEY reads the source and can't change it.
+# TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD sign the
+# updates; only a publishing run needs them.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Test builds everything and publishes nothing
+        type: choice
+        options: [test, publish]
+        default: test
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SOURCE: Mishumo-Troy-Lumadi/orion
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - name: Check the signing key is here
+        if: inputs.mode == 'publish'
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::Add the TAURI_SIGNING_PRIVATE_KEY secret before publishing."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - id: source
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "version=$version"
+            echo "tag=v$version-build.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+      - name: Make a hidden draft release
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.source.outputs.tag }}
+          VERSION: ${{ steps.source.outputs.version }}
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          **Windows:** download the \`.exe\` installer. If SmartScreen appears, choose *More info*, then *Run anyway*.
+
+          **Mac:** download the \`.dmg\`: \`aarch64\` for Apple silicon (M1 and later), \`x64\` for Intel. Drag Orion Worship to Applications and open it once. When macOS blocks it, go to *System Settings > Privacy & Security* and choose *Open Anyway*.
+
+          <!-- source: $SHA -->
+          NOTES
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Orion Worship $VERSION (build $GITHUB_RUN_NUMBER)" --notes-file "$RUNNER_TEMP/notes.md"
+
+  build:
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            runner: windows-latest
+          - name: Mac (Apple silicon)
+            runner: macos-latest
+            arch: aarch64
+          # Built on a real Intel Mac: the speech engine compiles C++ for the processor it runs on.
+          - name: Mac (Intel)
+            runner: macos-15-intel
+            arch: x64
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      # Error lines only, without the source lines a compiler prints under them.
+      ERRORS: '^ *(error(\[|:)|Error:|--> |test .* FAILED|test result: FAILED|npm error|failed to |src/[^ ]+: error TS)'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Install the Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/install-vulkan-sdk.ps1
+      - name: Run the Rust tests
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: |
+          log="$RUNNER_TEMP/tests.log"
+          if ! cargo test > "$log" 2>&1; then
+            grep -aE "$ERRORS" "$log" | cut -c1-200 || true
+            exit 1
+          fi
+          grep -a '^test result' "$log"
+      - name: Install the packages
+        run: npm ci --no-fund --no-audit
+      - name: Build
+        env:
+          MODE: ${{ inputs.mode }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.mode == 'publish' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.mode == 'publish' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          args=()
+          if [ "$MODE" = test ]; then
+            # A test run has no signing key, so it leaves out the update files.
+            echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/test.json"
+            args=(--config "$RUNNER_TEMP/test.json")
+          fi
+          if ! npx tauri build "${args[@]}" > "$log" 2>&1; then
+            grep -aE "$ERRORS" "$log" | cut -c1-200 || true
+            exit 1
+          fi
+      - name: Collect the installers
+        env:
+          MODE: ${{ inputs.mode }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          bundle=src-tauri/target/release/bundle
+          mkdir installers
+          if [ "$RUNNER_OS" = Windows ]; then
+            files=("nsis/Orion Worship_${VERSION}_x64-setup.exe" "msi/Orion Worship_${VERSION}_x64_en-US.msi")
+            signed=("${files[@]}")
+          else
+            files=("dmg/Orion Worship_${VERSION}_${ARCH}.dmg")
+            signed=("macos/Orion Worship.app.tar.gz")
+          fi
+          for file in "${files[@]}"; do
+            name=$(basename "$file")
+            cp "$bundle/$file" "installers/${name// /.}"
+          done
+          if [ "$MODE" = publish ]; then
+            for file in "${signed[@]}"; do
+              name=$(basename "$file")
+              # Both Macs make the same archive name.
+              name=${name/%.app.tar.gz/_${VERSION}_${ARCH}.app.tar.gz}
+              cp "$bundle/$file" "installers/${name// /.}"
+              cp "$bundle/$file.sig" "installers/${name// /.}.sig"
+            done
+          fi
+          ls -l installers
+      - name: Add them to the draft release
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release upload "$TAG" installers/* --repo "$GITHUB_REPOSITORY" --clobber
+
+  # The release stays a hidden draft unless all three builds worked.
+  publish:
+    if: inputs.mode == 'publish'
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          # Every commit and tag, for the notes since the last release.
+          fetch-depth: 0
+      - name: Write latest.json
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          # The files sit next to latest.json on the website.
+          base=$(jq -r '.plugins.updater.endpoints[0]' src-tauri/tauri.conf.json | sed 's|/latest\.json$||')
+          mkdir "$RUNNER_TEMP/files"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/files"
+
+          platforms=(
+            "windows-x86_64-nsis|_x64-setup.exe"
+            "windows-x86_64-msi|_x64_en-US.msi"
+            "darwin-aarch64-app|_aarch64.app.tar.gz"
+            "darwin-x86_64-app|_x64.app.tar.gz"
+          )
+          echo '{}' > "$RUNNER_TEMP/platforms.json"
+          for entry in "${platforms[@]}"; do
+            key=${entry%%|*}
+            name="Orion.Worship_$version${entry#*|}"
+            if [ ! -s "$RUNNER_TEMP/files/$name" ] || [ ! -s "$RUNNER_TEMP/files/$name.sig" ]; then
+              echo "::error::No signed $name in the release."
+              exit 1
+            fi
+            jq --arg key "$key" --arg url "$base/$(jq -rn --arg n "$name" '$n | @uri')" \
+              --arg sig "$(cat "$RUNNER_TEMP/files/$name.sig")" \
+              '.[$key] = { url: $url, signature: $sig }' "$RUNNER_TEMP/platforms.json" > "$RUNNER_TEMP/next.json"
+            mv "$RUNNER_TEMP/next.json" "$RUNNER_TEMP/platforms.json"
+          done
+          # Without an installer type: the Windows setup and each Mac's archive.
+          jq '. + { "windows-x86_64": .["windows-x86_64-nsis"], "darwin-aarch64": .["darwin-aarch64-app"], "darwin-x86_64": .["darwin-x86_64-app"] }' \
+            "$RUNNER_TEMP/platforms.json" > "$RUNNER_TEMP/next.json"
+
+          # What's new: the commits since the last release here, or since the
+          # source's own last release for the first one, without version bumps.
+          previous=$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null \
+            | sed -nE 's/.*<!-- source: ([0-9a-f]{40}) -->.*/\1/p' | head -1 || true)
+          [ -n "$previous" ] || previous=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          if [ -n "$previous" ] && git rev-parse -q --verify "$previous^{commit}" > /dev/null; then
+            range="$previous..HEAD"
+          else
+            range="-20 HEAD"
+          fi
+          notes=$(git log --no-merges --format='- %s' $range | grep -v '^- Bump the version' || true)
+
+          jq -n --arg version "$version" --arg notes "$notes" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --slurpfile platforms "$RUNNER_TEMP/next.json" \
+            '{ version: $version, notes: $notes, pub_date: $date, platforms: $platforms[0] }' > "$RUNNER_TEMP/latest.json"
+          gh release upload "$TAG" "$RUNNER_TEMP/latest.json" --repo "$GITHUB_REPOSITORY" --clobber
+      - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
